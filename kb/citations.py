@@ -73,8 +73,60 @@ def _first_h1(body):
     return ""
 
 
+_CITE_RESIDUE_RE = re.compile(
+    r"^(?:notes?\s+on\s+the\s+citation\s+as\s+received|notes?|sourcing\s+note|"
+    r"full[\s-]?(?:\w+\s){0,2}text|full\s+citation|crossref|a\s+note\s+on|"
+    r"cross-reference|verification|doi:|open\s+access|pmid|pmcid|epub|"
+    r"published|preprint|issn|isbn)(?=\s|$|,)",
+    re.I)
+
+# Markers that never belong inside a citation: cut the text there. Covers the
+# Gulati-style "Chapter DOI: ... (this is the chapter's own DOI, not the
+# book's) See <note title>" run-on and trailing PMID/ISSN identifier strings.
+_CITE_HARD_CUT_RE = re.compile(
+    r"(?i)\s+(?:notes?\s+on\s+the\s+citation|chapter\s+doi|book\s+doi|isbn|issn|"
+    r"pmid|pmcid|full[\s-]?(?:\w+\s){0,2}text|sourcing\s+note|crossref|"
+    r"open\s+access|epub|preprint)\b"
+    r"|\s+(?:the\s+analysis\s+is\s+in|indexed\s+at|archived\s+at)\b"
+    r"|\s+see\s+[A-Z][^.]{0,80}?\b(?:19|20)\d\d\b")
+
+
+def _tidy_citation_text(text):
+    """Bibliographic text only: no markdown links, no provenance residue, no
+    trailing DOI/URL that the widget's own link already renders.
+
+    Vault notes keep working notes inside their Full citation block: a
+    "Notes on the citation as received: ..." line, "Crossref gives the year of
+    issue as 2018, this vault uses 2019", "Full text: [PDF](...)", "Note: the
+    DOI above should be spot-checked". Visitors were reading all of it. The
+    citation is the reference itself; keep that, drop the note-to-self.
+    """
+    s = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+)\)", r"\1", text or "")
+    # The widget renders its own link, so a URL inside the text is clutter, and
+    # prose that follows one is note-to-self anyway ("... indexed at <url>; the
+    # analysis is in <note title>"). Cut at the first embedded URL.
+    s = re.split(r"\s+https?://", s, maxsplit=1)[0]
+    s = _CITE_HARD_CUT_RE.split(re.sub(r"\s+", " ", s).strip(), maxsplit=1)[0]
+    sentences = re.split(r"(?<=[.!?])\s+", s.strip())
+    kept = [x for x in sentences if x and not _CITE_RESIDUE_RE.match(x.strip())]
+    s = " ".join(kept)
+    for _ in range(3):
+        s2 = re.sub(
+            r"(?:[\.\s,]*)(?:DOI:\s*)?(?:https?://(?:dx\.)?doi\.org/\S+|\b10\.\d{4,}\S*)\s*\.?\s*$",
+            "", s, flags=re.I)
+        if s2 == s:
+            break
+        s = s2
+    s = re.sub(r"\s+", " ", s).strip().strip(",;").strip()
+    if s and not s.endswith((".", "?", "!", ":")):
+        s += "."
+    return s
+
+
 def _extract_full_citation(body):
-    out, capturing = [], False
+    """The citation is the first paragraph of the Full citation section.
+    Anything after a blank line is the note's own annotation."""
+    out, capturing, seen = [], False, False
     for line in body.split("\n"):
         if re.match(r"^#{1,6}\s", line):
             if capturing:
@@ -82,10 +134,16 @@ def _extract_full_citation(body):
             if re.match(r"^#{1,6}\s+Full citation\s*$", line, re.IGNORECASE):
                 capturing = True
             continue
-        if capturing:
-            out.append(line)
+        if not capturing:
+            continue
+        if not line.strip():
+            if seen:
+                break
+            continue
+        seen = True
+        out.append(line)
     text = _clean_md(" ".join(line.strip() for line in out if line.strip()))
-    return re.sub(r"\s+", " ", text).strip()
+    return _tidy_citation_text(re.sub(r"\s+", " ", text))
 
 
 def _extract_callout_citation(body):
@@ -103,7 +161,7 @@ def _extract_callout_citation(body):
         else:
             break
     text = _clean_md(" ".join(line.strip() for line in out if line.strip()))
-    return re.sub(r"\s+", " ", text).strip()
+    return _tidy_citation_text(re.sub(r"\s+", " ", text))
 
 
 def _safe_url(u):
@@ -255,7 +313,7 @@ def _author_year_match(entry, hay):
         # Single-author notes are surname-collision prone ("Hall 2020" must
         # not match "Caselli, Hall, and Henner 2020"): require the literal
         # "surname year" pair.
-        return re.search(re.escape(surnames[0]) + r"\s*,?\s*" + year, hay) \
+        return re.search(re.escape(surnames[0]) + r"\s*,?\s*\(?\s*" + year + r"\)?", hay) \
             is not None
     if len(surnames) <= 3:
         return all(s in hay for s in surnames)
